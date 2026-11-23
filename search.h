@@ -5,14 +5,14 @@
 #include "tokenizer.h"
 #include <stdbool.h>
 
-typedef struct{
+typedef struct SearchDocData{
     const Document *document;  // pointing to existing document from document.h
     TokenList tokens;  // tokenized text that will be initialized within load_document_linear_search function
     int matched;  // number of exact match of words
     int score; // currently not used
 }SearchDocData;
 
-typedef struct{
+typedef struct SearchInpData{
     TokenList tokens;  // tokenized text of user input , initialized from load_userinput_linear_search
     int *weight;  // currently not used
 }SearchInpData;
