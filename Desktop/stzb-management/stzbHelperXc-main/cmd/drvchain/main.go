@@ -138,6 +138,11 @@ type state struct {
 	// 必须复用原 appseq,不能再 compSeq++ 给新号——否则同一字节位置出现两个不同 appseq,
 	// 服务端判为矛盾、停止 ack、整条自驱冻死(2026-11-27 埋点实锤:重传的 90009 拿到新 appseq)。
 	compSeqBySeq map[uint32]uint32
+	// compLockSeq:锁定时的客户端字节前沿(= 锁定帧的 clientEnd)。native seq < 它的帧,
+	// 是锁定前就已发出的老段;它带着客户端原始 appseq、服务端锁定前已按原号收过,
+	// relock 清了 compSeqBySeq 后查不到原号,绝不能重写成我方当前号(偏大)——否则流的
+	// 靠前位置冒出一个大 appseq → 倒挂/重号 → 服务端停 ack、整条报表流 stall(§17 实锤)。
+	compLockSeq uint32
 	compTS        uint32
 	compReady     bool      // 见过客户端活动连接、帧头可用
 	compWaitReply bool      // 已插一帧，等它的回包
@@ -1811,6 +1816,7 @@ func compOutbound(h uintptr, pkt, addr []byte, st *state) {
 			st.liveHdr = append(st.liveHdr[:0], body[:frameHeaderSize]...)
 			st.clientAck = ack            // 这条连接自己的 ack（修复点）
 			st.clientEnd = seq + uint32(plen)
+			st.compLockSeq = seq + uint32(plen) // 锁定前沿:之前的老段重传时保留原始 appseq(§17 修复)
 			st.shift = 0                   // 新连接，还没插过字节
 			st.shiftPts = st.shiftPts[:0]
 			st.compInsPts = st.compInsPts[:0]
@@ -1868,7 +1874,16 @@ func compOutbound(h uintptr, pkt, addr []byte, st *state) {
 			if st.compSeqBySeq == nil {
 				st.compSeqBySeq = map[uint32]uint32{}
 			}
-			if prev, ok := st.compSeqBySeq[seq]; ok {
+			rewrite := true
+			if int32(seq-st.compLockSeq) < 0 {
+				// 锁定前就已发出的老段(retransmit):帧里带着客户端原始 appseq,
+				// 服务端锁定前已按原号收过。relock 清了 compSeqBySeq 查不到原号,若重写成
+				// 我方当前号(偏大)→ 流靠前位置冒大 appseq、还和后面正经帧重号 → 倒挂 →
+				// 服务端停 ack、整条报表流 stall(§17 实锤:连接 49992 唯一倒挂就是这个)。
+				// 保留原始 appseq、一个字节都不改。
+				outAppSeq = binary.BigEndian.Uint32(body[48:52])
+				rewrite = false
+			} else if prev, ok := st.compSeqBySeq[seq]; ok {
 				outAppSeq = prev // 精确重传:复用原号
 			} else if int32(seq-prevFrontier) < 0 {
 				// 老段但不是精确同 seq(乱序/重分段):找 <=seq 的最近已分配号复用,不占新号。
@@ -1893,7 +1908,9 @@ func compOutbound(h uintptr, pkt, addr []byte, st *state) {
 					st.compSeqBySeq = map[uint32]uint32{seq: st.compSeq}
 				}
 			}
-			binary.BigEndian.PutUint32(body[48:52], outAppSeq)
+			if rewrite {
+				binary.BigEndian.PutUint32(body[48:52], outAppSeq)
+			}
 			if compShadow {
 				// 影子模式：每个客户端真 92 后面补恰好一帧（唯一稳回包的位置）。
 				// 不等 90009、不流水线、不失败重发——那些是打不中又拖垮连接的注入。
