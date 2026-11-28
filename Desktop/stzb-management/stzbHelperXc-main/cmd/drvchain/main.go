@@ -167,6 +167,10 @@ type state struct {
 	inExpSeeded bool
 	inBuf       map[uint32][]byte // 乱序缓存:seq -> payload
 	inStream    []byte            // 已排好序的入向字节流,按帧解析
+	// inAligned:compParseStream 是否已锚定到真帧边界。seed 多半落在帧中间,
+	// 锚定前只认「92 页 + zlib 魔数」这个唯一无歧义的锚点、逐字节丢弃前面的垃圾;
+	// 锚定后按长度走。relock 时清。
+	inAligned bool
 
 	pages int
 	// prevMin：上一页的最小 id，用于校验链式推进是否连续（跳页告警）。
@@ -246,6 +250,20 @@ func (st *state) compFeedInbound(seq uint32, p []byte) {
 			st.inStream = append(st.inStream, p[skip:]...)
 			st.inExpSeq += uint32(len(p) - skip)
 		} else {
+			// 整段都在当前流起点之前。关键(2026-11-28 实测):页的首段可能乱序/迟到,
+			// seq 比我们 seed 的那段小 → 旧代码当重传丢掉 → 丢了帧头(92+zlib 锚点)→ 整页解不出。
+			// 未对齐时,若这段能接到当前流头(seq+len == streamStart),前插回去,抓住帧头。
+			if !st.inAligned && len(st.inStream) > 0 {
+				streamStart := st.inExpSeq - uint32(len(st.inStream))
+				end := seq + uint32(len(p))
+				if int32(end-streamStart) >= 0 && int32(seq-streamStart) < 0 {
+					take := int(streamStart - seq) // end>=streamStart 保证 take<=len(p)
+					if take > 0 && take <= len(p) {
+						pre := append([]byte(nil), p[:take]...)
+						st.inStream = append(pre, st.inStream...) // 前插,流尾(inExpSeq)不动
+					}
+				}
+			}
 			return
 		}
 	}
@@ -280,38 +298,59 @@ func (st *state) compParseStream() [][]byte {
 	var pages [][]byte
 	s := st.inStream
 	i := 0
+	consumed := 0 // 只有 consumed 之前的字节可安全丢弃(已整帧解出的页 / 确认的锚点前垃圾)
 	for i+8 <= len(s) {
 		total := int(binary.BigEndian.Uint32(s[i:i+4])) + 4
 		cmd := binary.BigEndian.Uint32(s[i+4 : i+8])
-		if total < 13 || total > 1<<21 {
-			i++ // 长度非法 = 错位,逐字节找
+		lenOK := total >= 13 && total <= 1<<21
+
+		// 未对齐:只认「92 页」这个锚点(它的 0x0000005c + zlib 魔数在垃圾里几乎不可能
+		// 偶合)。非 92 的头一律跳过(我们只要 92 页)。
+		if !st.inAligned && !(lenOK && cmd == 92) {
+			i++
 			continue
+		}
+		// 已对齐却出现非法长度(丢段/损坏导致漂移)→ 退回未对齐,重新找锚点。
+		if st.inAligned && !lenOK {
+			st.inAligned = false
+			i++
+			continue
+		}
+		// 92 帧随时校验 zlib 魔数(锚定 + 防丢段后静默漂移)。
+		// 关键:只需帧头到 zlib 位(i+20)到齐即可判定,不必等整帧——
+		// 这样即使"帧头合法的大帧还没收全",也不会在未对齐时 break 卡死。
+		if cmd == 92 {
+			if i+20 > len(s) {
+				break // zlib 魔数位还没到,等更多字节
+			}
+			if !compHasZlib(s[i+16 : i+20]) {
+				st.inAligned = false
+				i++ // 不是真 92 帧(无 zlib),继续逐字节找
+				continue
+			}
+			if !st.inAligned {
+				consumed = i // 刚锚定:锚点前的字节(真垃圾)可丢
+			}
+			st.inAligned = true // 锚定/确认成功
 		}
 		if i+total > len(s) {
-			break // 这一帧还没收全,等更多字节
-		}
-		ok := true
-		if cmd == 92 {
-			ok = compHasZlib(s[i+16 : i+total]) // 92 页必须带 zlib,否则是错位
-		} else if i+total < len(s) {
-			// 非 92:用"下一帧头长度也合法"做对齐校验(到流尾则先信它)
-			if i+total+8 <= len(s) {
-				nt := int(binary.BigEndian.Uint32(s[i+total : i+total+4])) + 4
-				ok = nt >= 13 && nt <= 1<<21
-			}
-		}
-		if !ok {
-			i++ // 错位,逐字节重找
-			continue
+			break // 合法帧头,整帧还没收全,等更多字节
 		}
 		st.lastMsgID = binary.BigEndian.Uint32(s[i+8 : i+12]) // 保活心跳复用
 		if cmd == 92 {
 			pages = append(pages, append([]byte(nil), s[i:i+total]...))
 		}
 		i += total
+		consumed = i // 本帧已整帧消费
 	}
-	if i > 0 {
-		st.inStream = s[i:]
+	// 关键(2026-11-28):对齐前(consumed==0 且未对齐)保留整个缓冲——
+	// 页的首段(带 92 锚点)可能乱序迟到,compFeedInbound 会把它前插回来;
+	// 若这里像旧代码那样把扫过的 seg1..segN 丢掉,迟到的锚点段就无处可接、整页丢失。
+	// 只在超限(纯垃圾/无 92 的连接)时留尾部防爆。
+	if consumed > 0 {
+		st.inStream = s[consumed:]
+	} else if !st.inAligned && len(s) > 512<<10 {
+		st.inStream = s[len(s)-64<<10:]
 	}
 	return pages
 }
@@ -1778,6 +1817,7 @@ func compOutbound(h uintptr, pkt, addr []byte, st *state) {
 			st.compSrvAck = ack            // 先用客户端这帧的 ack 兜底，收到服务端数据后再抬高
 			st.compSrvSeeded = true
 			st.inExpSeeded = false // 新连接:入向重组重置
+			st.inAligned = false   // 新连接:解码重新锚定
 			st.inBuf = nil
 			st.inStream = st.inStream[:0]
 			st.hasBase = false
@@ -1891,11 +1931,15 @@ func compOutbound(h uintptr, pkt, addr []byte, st *state) {
 	}
 	if compDbg && onLocked {
 		cmd := uint32(0)
+		var cc int64 = -1
 		if magic {
 			cmd = binary.BigEndian.Uint32(body[44:48])
+			if cmd == 92 {
+				cc = compDecodeCursor(body) // 客户端 92 的游标:看是否和我方自驱游标撞车(服务端只答一次)
+			}
 		}
 		ack, _ := tcpAck(pkt)
-		compTrace(fmt.Sprintf("OUT nativeSeq=%d sentSeq=%d ack=%d len=%d fl=%s cmd=%d shift=%d appseq=%d", seq, seq+shift, ack, plen, tcpFlagsStr(pkt), cmd, shift, outAppSeq))
+		compTrace(fmt.Sprintf("OUT nativeSeq=%d sentSeq=%d ack=%d len=%d fl=%s cmd=%d shift=%d appseq=%d cliCursor=%d", seq, seq+shift, ack, plen, tcpFlagsStr(pkt), cmd, shift, outAppSeq, cc))
 	}
 	sendDivert(h, pkt, st.sendAddr(addr))
 
@@ -1987,7 +2031,9 @@ func compInject(h uintptr, addr []byte, st *state) {
 
 	pkt := wrapFrame(ip, tcp, frame, insertSeq, ack)
 	if compDbg {
-		compTrace(fmt.Sprintf("INJ insertSeq=%d ack=%d len=%d appseq=%d cursor=%d", insertSeq, ack, len(frame), appSeq, cursor))
+		// 整帧 hex(用于和竞品 comp.pcapng 里被服务端应答的 92 逐字节比对:
+		// 找服务端"收了却不答"我方注入 92 的那个隐蔽字节/字段差)。
+		compTrace(fmt.Sprintf("INJ insertSeq=%d ack=%d len=%d appseq=%d cursor=%d hex=%x", insertSeq, ack, len(frame), appSeq, cursor, frame))
 	}
 	if pkt == nil || !sendDivert(h, pkt, st.sendAddr(addr)) {
 		st.mu.Lock()
@@ -2090,6 +2136,16 @@ func compInbound(h uintptr, pkt, addr []byte, st *state) {
 		s := compShiftForAck(st.shiftPts, iack)
 		st.mu.Unlock()
 		compTrace(fmt.Sprintf("IN  seq=%d ack=%d len=%d fl=%s  ackFix-=%d", iseq, iack, iln, tcpFlagsStr(pkt), s))
+		// 入向小帧 dump:确认"自注入后服务端那个 14B 回应"的身份。
+		// 竞品 pcap 实测该帧 = cmd=90008 服务端心跳(0000000a 00015f98 00000000 05 a8),
+		// 非错误码、非对我方 92 的应答。小帧带 cmd 能区分心跳 vs 真·应答/错误帧。
+		if ipl, okp := tcpPayload(pkt); okp && len(ipl) > 0 && len(ipl) < 64 {
+			icmd := uint32(0)
+			if len(ipl) >= 8 {
+				icmd = binary.BigEndian.Uint32(ipl[4:8])
+			}
+			compTrace(fmt.Sprintf("IN-small cmd=%d hex=%x", icmd, ipl))
+		}
 	}
 	// 抬高服务端发送水位：收到的每段数据都把 compSrvAck 推到 (seq+len)。
 	if inSeq, oks := tcpSeq(pkt); oks {
