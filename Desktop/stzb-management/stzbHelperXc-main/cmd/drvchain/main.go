@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"compress/zlib"
 	"encoding/binary"
@@ -23,10 +24,11 @@ import (
 
 var (
 	wdDLL     = syscall.NewLazyDLL(`C:\Users\User\Desktop\moneyyyy\wd\WinDivert.dll`)
-	procOpen  = wdDLL.NewProc("WinDivertOpen")
-	procRecv  = wdDLL.NewProc("WinDivertRecv")
-	procSend  = wdDLL.NewProc("WinDivertSend")
-	procClose = wdDLL.NewProc("WinDivertClose")
+	procOpen     = wdDLL.NewProc("WinDivertOpen")
+	procRecv     = wdDLL.NewProc("WinDivertRecv")
+	procSend     = wdDLL.NewProc("WinDivertSend")
+	procClose    = wdDLL.NewProc("WinDivertClose")
+	procSetParam = wdDLL.NewProc("WinDivertSetParam")
 )
 
 const (
@@ -128,6 +130,11 @@ type state struct {
 
 	buf       []byte
 	expectLen int
+	// pageRaws：被动路径的已解出 92 页队列（原始压缩帧，含帧头）。
+	// 2026-11-30：旧 collect/takePage 只认「TCP 段开头的单帧」，段内打包多帧、
+	// 92 页跟在非 92 推送帧后面、或帧头跨段时都会丢页。改为走 compFeedInbound(seq 重组)
+	// + compParseStream(92+zlib 锚点)把一段里的所有页取全、入队，takePage 逐页弹出。
+	pageRaws [][]byte
 
 	// comp 模式：忠实复刻竞品抓包实测的链路（见 HANDOFF 2026-11-26 竞品机制）。
 	// 全局 appseq 计数器：出向每一帧（客户端帧或我们插的帧）都改写成连续 +1 的号，
@@ -143,6 +150,23 @@ type state struct {
 	// relock 清了 compSeqBySeq 后查不到原号,绝不能重写成我方当前号(偏大)——否则流的
 	// 靠前位置冒出一个大 appseq → 倒挂/重号 → 服务端停 ack、整条报表流 stall(§17 实锤)。
 	compLockSeq uint32
+	// taken:STZB_TAKEOVER=1 下,客户端已 FIN/RST 关掉这条报表连接,我方把它"接管"成影子连接
+	// (服务端不知道该关、靠心跳续命,我方独占注入+自驱)。接管后:不 relock、入向不回放给
+	// 客户端 OS(隔离)、由我方给服务端发 ACK。客户端已退场,这条连接上再无客户端帧 → appseq
+	// 纯我方序列、无并发倒挂。目标:复刻竞品"一条连接用到底"的高吞吐。
+	taken bool
+	// UI 活动帧复刻(STZB_UIKEEP=1):竞品实抓(comp_live2.pcap)实证——服务端靠"用户正活跃在
+	// 战报页"的遥测帧保持供报模式。885={"uiName":"ReportProfileView",...}(开报表页),7041 配套;
+	// 694+90006 每 ~60s 一对(周期"还在看")。我方从不发 → 停手后服务端停答、连接转冷。这里存下
+	// 客户端这些帧当模板,锁定后补发 885/7041、自驱期周期补发 694/90006,把服务端骗在供报模式。
+	uiTpl      map[uint32][]byte // cmd -> 最近一帧完整模板
+	uiOpenedAt time.Time         // 最近一次补发 885/7041 的时间(本连接)
+	uiKeepAt   time.Time         // 最近一次补发 694/90006 的时间
+	// 围栏串行注入(STZB_FENCE=1,仿竞品 enhanced_capture_protocol 的状态机):
+	// Ready→AwaitingResponse→(解页)→Ready。严格一次一个请求、只在客户端安静(fence)时注入、
+	// 关看门狗乱重发、按节奏推进,避免和客户端帧抢序污染连接(竞品不坏游戏的关键)。
+	lastClientFrame time.Time // 最近一个客户端 magic 帧的时间(围栏:安静才注入)
+	fenceSentAt     time.Time // 本次注入发出时间(超时判定)
 	compTS        uint32
 	compReady     bool      // 见过客户端活动连接、帧头可用
 	compWaitReply bool      // 已插一帧，等它的回包
@@ -172,6 +196,10 @@ type state struct {
 	inExpSeeded bool
 	inBuf       map[uint32][]byte // 乱序缓存:seq -> payload
 	inStream    []byte            // 已排好序的入向字节流,按帧解析
+	// pendingServerAcks:收到的非 92 服务端推送帧(5028/2100/2200/694 等)的 msgID,待发 90009 签收。
+	// 竞品实证(comp_live2:90009 值 9/9 命中入向非 92 帧 msgID):服务端在报表流里穿插推这些帧,
+	// 每个要客户端 90009 签收其 msgID,不签就按流控停发下一页——这是"答1个就停"的真因。
+	pendingServerAcks []uint32
 	// inAligned:compParseStream 是否已锚定到真帧边界。seed 多半落在帧中间,
 	// 锚定前只认「92 页 + zlib 魔数」这个唯一无歧义的锚点、逐字节丢弃前面的垃圾;
 	// 锚定后按长度走。relock 时清。
@@ -341,9 +369,17 @@ func (st *state) compParseStream() [][]byte {
 		if i+total > len(s) {
 			break // 合法帧头,整帧还没收全,等更多字节
 		}
-		st.lastMsgID = binary.BigEndian.Uint32(s[i+8 : i+12]) // 保活心跳复用
+		mid := binary.BigEndian.Uint32(s[i+8 : i+12])
+		st.lastMsgID = mid // 保活心跳复用
 		if cmd == 92 {
 			pages = append(pages, append([]byte(nil), s[i:i+total]...))
+		} else if cmd != 90008 && mid != 0 {
+			// 非 92 服务端推送帧(5028/2100/2200/694 等,90008 心跳 msgid=0 除外):
+			// 收集 msgID,由 compInbound 发 90009 签收(竞品实证:不签服务端就停发下一页)。
+			st.pendingServerAcks = append(st.pendingServerAcks, mid)
+			if len(st.pendingServerAcks) > 256 {
+				st.pendingServerAcks = st.pendingServerAcks[len(st.pendingServerAcks)-64:]
+			}
 		}
 		i += total
 		consumed = i // 本帧已整帧消费
@@ -421,6 +457,7 @@ var listenOnly = os.Getenv("STZB_LISTEN_ONLY") == "1"
 var compShadow = os.Getenv("STZB_SHADOW") != "0"
 
 func main() {
+	capInit() // 纯抓包透传(STZB_CAPTURE 设了才生效)
 	if len(os.Args) > 2 {
 		switch os.Args[2] {
 		case "zero":
@@ -482,6 +519,12 @@ func main() {
 		os.Exit(1)
 	}
 	defer procClose.Call(h)
+	if captureOnly {
+		// 抓包:队列调到最大,防爆发(大量 1452 报表帧)溢出丢包。
+		procSetParam.Call(h, 0, 16384)    // QUEUE_LENGTH 最大
+		procSetParam.Call(h, 2, 33554432) // QUEUE_SIZE 32MB 最大
+		procSetParam.Call(h, 1, 16000)    // QUEUE_TIME 最大
+	}
 	fmt.Printf("drvchain 启动：%ds fire=%d out_n=%d（帧头取任意客户端帧）\n", seconds, envMs("STZB_FIRE", 0), envMs("STZB_OUT_N", 4))
 
 	var st state
@@ -578,6 +621,70 @@ func main() {
 					compTrace(fmt.Sprintf("HB  keepalive 90009 msgID=%d", mid))
 				}
 			}
+			// UI 活动保活:自驱中每 ~UIKEEP_MS(默认 55s)补发一对 694+90006(竞品实证的周期"还在看"),
+			// 让服务端保持供报模式。只在已自驱(cursor>0)且模板已捕获时发。
+			if os.Getenv("STZB_UIKEEP") == "1" && ready && len(oaddr) > 0 {
+				st.mu.Lock()
+				due := st.cursor > 0 && st.uiTpl != nil &&
+					(st.uiKeepAt.IsZero() || time.Since(st.uiKeepAt) > time.Duration(envMs("STZB_UIKEEP_MS", 55000))*time.Millisecond)
+				if due {
+					st.uiKeepAt = time.Now()
+				}
+				st.mu.Unlock()
+				if due {
+					compInjectUI(h, oaddr, &st, 694)
+					compInjectUI(h, oaddr, &st, 90006)
+					if compDbg {
+						compTrace("UIKEEP 周期补发 694+90006")
+					}
+				}
+			}
+		}
+	}()
+
+	// 围栏串行注入驱动(STZB_FENCE=1,仿竞品 enhanced_capture_protocol 状态机):
+	// 严格一次一个请求、只在客户端安静(fence)时注入、按节奏推进、不乱重发——避免和客户端帧
+	// 抢序污染连接。注入只由这里驱动(compOutbound 的触发在围栏模式下已关)。
+	go func() {
+		if os.Getenv("STZB_FENCE") != "1" || compShadow {
+			return
+		}
+		quiesce := time.Duration(envMs("STZB_FENCE_QUIESCE_MS", 150)) * time.Millisecond
+		timeout := time.Duration(envMs("STZB_FENCE_TIMEOUT_MS", 2500)) * time.Millisecond
+		pace := time.Duration(envMs("STZB_FENCE_PACE_MS", 450)) * time.Millisecond
+		for range time.Tick(25 * time.Millisecond) {
+			if !time.Now().Before(deadline) {
+				return
+			}
+			st.mu.Lock()
+			ready := st.compReady && st.outKey != 0 && st.liveHdr != nil
+			waiting := st.compWaitReply
+			quiet := !st.lastClientFrame.IsZero() && time.Since(st.lastClientFrame) > quiesce
+			sinceReply := time.Since(st.lastReply)
+			sentAgo := time.Since(st.fenceSentAt)
+			oaddr := append([]byte(nil), st.outAddr...)
+			st.mu.Unlock()
+			if !ready || len(oaddr) == 0 {
+				continue
+			}
+			if waiting { // AwaitingResponse:超时清在途(容许推进),不在此重发同游标
+				if sentAgo > timeout {
+					st.mu.Lock()
+					st.compWaitReply = false
+					st.mu.Unlock()
+					if compDbg {
+						compTrace("FENCE 超时清在途")
+					}
+				}
+				continue
+			}
+			// Ready:客户端安静(围栏)+ 距上次解页满节奏 → 严格注入一个
+			if quiet && sinceReply > pace {
+				st.mu.Lock()
+				st.fenceSentAt = time.Now()
+				st.mu.Unlock()
+				compInject(h, oaddr, &st)
+			}
 		}
 	}()
 
@@ -594,13 +701,21 @@ func main() {
 			continue
 		}
 		pkt := buf[:n]
+		if captureOnly {
+			// 纯抓包(SNIFF 模式):只落盘,不转发也不注入——原包已照常流过协议栈,
+			// 与竞品自己的注入互不干扰。抓竞品真实双向字节流。
+			capWrite(pkt)
+			goto printStats
+		}
 		if compMode {
 			if toServer(pkt) {
 				compOutbound(h, pkt, addr, &st)
 			} else {
 				compInbound(h, pkt, addr, &st)
 			}
-			compWatchdog(h, addr, &st)
+			if os.Getenv("STZB_FENCE") != "1" {
+				compWatchdog(h, addr, &st) // 围栏模式:不走看门狗乱重发,由 fence 驱动串行推进
+			}
 			goto printStats
 		}
 		if toServer(pkt) {
@@ -1190,7 +1305,7 @@ func handleInbound(h uintptr, pkt, addr []byte, st *state) {
 				st.allBuf = st.allBuf[len(st.allBuf)-(1<<20):]
 			}
 		}
-		if st.expectLen == 0 && len(body) >= 18 {
+		if os.Getenv("STZB_DBG") == "1" && len(body) >= 18 {
 			if c := binary.BigEndian.Uint32(body[4:8]); c != 92 {
 				tail := body[17:]
 				if len(tail) > 24 {
@@ -1202,7 +1317,8 @@ func handleInbound(h uintptr, pkt, addr []byte, st *state) {
 					binary.BigEndian.Uint32(body[8:12]), tail)
 			}
 		}
-		st.collect(body)
+		inSeq, _ := tcpSeq(pkt)
+		st.collect(inSeq, body)
 		done, page, msgID := st.takePage()
 		if done {
 			st.pages++
@@ -1305,7 +1421,7 @@ func handleInbound(h uintptr, pkt, addr []byte, st *state) {
 			st.mu.Unlock()
 			fmt.Printf("[%s] 第 %d 页：解压 %d 字节，msgID=%d，下一页游标 %d\n",
 				time.Now().Format("15:04:05"), pages, len(page), msgID, cur)
-			if dumpPath := os.Getenv("STZB_DUMP"); dumpPath != "" && len(body) > 17 {
+			if dumpPath := os.Getenv("STZB_DUMP"); dumpPath != "" && len(page) > 0 {
 				if f, ferr := os.OpenFile(dumpPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); ferr == nil {
 					fmt.Fprintf(f, "92 %s\n", hex.EncodeToString(page))
 					f.Close()
@@ -1791,6 +1907,51 @@ func compOutbound(h uintptr, pkt, addr []byte, st *state) {
 		plen = len(body)
 	}
 	magic := hasBody && plen >= frameHeaderSize && binary.BigEndian.Uint32(body[4:8]) == 0x0000B056
+	tcpFlags := byte(0)
+	if len(tcp) >= 14 {
+		tcpFlags = tcp[13]
+	}
+	isFin := tcpFlags&0x01 != 0
+	isRst := tcpFlags&0x04 != 0
+	takeover := os.Getenv("STZB_TAKEOVER") == "1" && !compShadow
+
+	// 接管(STZB_TAKEOVER=1):客户端在锁定的报表连接上发 FIN/RST 要关连接时 →
+	// 吞掉不转发给服务端,把这条连接接管成影子连接。服务端收不到 FIN、连接保持 Established,
+	// 我方靠心跳续命 + 独占注入,在这一条连接上全速自驱(复刻竞品"一条连接用到底")。
+	// 客户端已退场,之后这条连接上再无客户端帧,appseq 纯我方序列、无并发倒挂。
+	if takeover && (isFin || isRst) {
+		st.mu.Lock()
+		// 只接管"已经在产出数据"的连接(cursor>0 = 至少解出过一页)。没产出就接管
+		// 等于攥着一条没报表流的死连接,自驱循环(靠解页触发注入)永远起不来。
+		onThis := st.outKey != 0 && sport == st.outKey && st.compReady && st.cursor > 0
+		wasTaken := st.taken
+		if onThis {
+			st.taken = true
+		}
+		st.mu.Unlock()
+		if onThis {
+			if compDbg && !wasTaken {
+				compTrace(fmt.Sprintf("TAKEOVER 接管连接 sport=%d(吞客户端 %s,转影子自驱)", sport, tcpFlagsStr(pkt)))
+			}
+			return // 吞掉:不转发给服务端,连接归我方
+		}
+	}
+
+	// UI 活动帧复刻:捕获客户端的 885/7041/694/90006 当模板(存最新一帧),供锁定后补发保活。
+	if os.Getenv("STZB_UIKEEP") == "1" && magic {
+		c := binary.BigEndian.Uint32(body[44:48])
+		if c == 885 || c == 7041 || c == 694 || c == 90006 {
+			total := int(binary.BigEndian.Uint32(body[0:4])) + 4
+			if total >= frameHeaderSize && total <= len(body) {
+				st.mu.Lock()
+				if st.uiTpl == nil {
+					st.uiTpl = map[uint32][]byte{}
+				}
+				st.uiTpl[c] = append([]byte(nil), body[:total]...)
+				st.mu.Unlock()
+			}
+		}
+	}
 
 	st.mu.Lock()
 	var trigNext, trigFirst bool
@@ -1805,6 +1966,8 @@ func compOutbound(h uintptr, pkt, addr []byte, st *state) {
 		aseq := binary.BigEndian.Uint32(body[48:52])
 		ts := binary.BigEndian.Uint32(body[52:56])
 		switch {
+		case cmd == 92 && sport != st.outKey && st.taken:
+			// 接管态:已独占一条影子连接,新连接的 92 不接管,原样放行(让游戏自己那条连接正常跑)。
 		case cmd == 92 && sport != st.outKey:
 			// （重新）锁定到这条发报请求的连接，全部状态按这条连接重置。
 			st.outKey = sport
@@ -1817,6 +1980,7 @@ func compOutbound(h uintptr, pkt, addr []byte, st *state) {
 			st.clientAck = ack            // 这条连接自己的 ack（修复点）
 			st.clientEnd = seq + uint32(plen)
 			st.compLockSeq = seq + uint32(plen) // 锁定前沿:之前的老段重传时保留原始 appseq(§17 修复)
+			st.taken = false               // 新连接:接管标记清空
 			st.shift = 0                   // 新连接，还没插过字节
 			st.shiftPts = st.shiftPts[:0]
 			st.compInsPts = st.compInsPts[:0]
@@ -1824,6 +1988,7 @@ func compOutbound(h uintptr, pkt, addr []byte, st *state) {
 			st.compSrvSeeded = true
 			st.inExpSeeded = false // 新连接:入向重组重置
 			st.inAligned = false   // 新连接:解码重新锚定
+			st.pendingServerAcks = nil // 新连接:待签收清空
 			st.inBuf = nil
 			st.inStream = st.inStream[:0]
 			st.hasBase = false
@@ -1958,10 +2123,34 @@ func compOutbound(h uintptr, pkt, addr []byte, st *state) {
 		ack, _ := tcpAck(pkt)
 		compTrace(fmt.Sprintf("OUT nativeSeq=%d sentSeq=%d ack=%d len=%d fl=%s cmd=%d shift=%d appseq=%d cliCursor=%d", seq, seq+shift, ack, plen, tcpFlagsStr(pkt), cmd, shift, outAppSeq, cc))
 	}
+	// 围栏:记录最近客户端 magic 帧时间,围栏驱动据此判断"客户端安静"才注入。
+	if magic && onLocked {
+		st.mu.Lock()
+		st.lastClientFrame = time.Now()
+		st.mu.Unlock()
+	}
 	sendDivert(h, pkt, st.sendAddr(addr))
 
+	// 围栏模式:注入全部由 fence 驱动 goroutine 串行推进,这里不触发(避免抢序)。
+	if os.Getenv("STZB_FENCE") == "1" {
+		return
+	}
+
 	if trigFirst {
-		go compInject(h, addr, st)
+		// 锁定后:先补发 885+7041(打开报表会话,竞品开场帧),再启动自驱注入。
+		if os.Getenv("STZB_UIKEEP") == "1" {
+			go func() {
+				compInjectUI(h, addr, st, 885)
+				compInjectUI(h, addr, st, 7041)
+				st.mu.Lock()
+				st.uiOpenedAt = time.Now()
+				st.uiKeepAt = time.Now() // 开场即算一次保活,55s 后再周期补
+				st.mu.Unlock()
+				compInject(h, addr, st)
+			}()
+		} else {
+			go compInject(h, addr, st)
+		}
 	} else if trigNext {
 		go func() {
 			time.Sleep(time.Duration(envMs("STZB_NEXT_MS", 250)) * time.Millisecond)
@@ -1972,8 +2161,16 @@ func compOutbound(h uintptr, pkt, addr []byte, st *state) {
 
 func compInject(h uintptr, addr []byte, st *state) {
 	st.mu.Lock()
+	if listenOnly {
+		st.mu.Unlock() // 纯被动(STZB_LISTEN_ONLY=1)：comp 模式下也绝不注入，只被动抓客户端自己的突发
+		return
+	}
 	if !st.compReady || st.liveHdr == nil || st.outIP == nil || st.outTCP == nil {
 		st.mu.Unlock()
+		return
+	}
+	if os.Getenv("STZB_ONESHOT") == "1" && st.inserted >= 1 {
+		st.mu.Unlock() // 单发静默验证：只注入 1 次，之后纯被动接收服务端突发（验证一请求是否回多页）
 		return
 	}
 	if st.compWaitReply && !compShadow {
@@ -2129,6 +2326,71 @@ func compSendAck(h uintptr, addr []byte, st *state, msgID uint32) {
 	}
 }
 
+// compInjectUI 复刻客户端的 UI 活动帧(885/7041/694/90006):取存下的模板,用当前连接的
+// token/头 + 新 appseq/ts 重封(载荷按 ts 重异或),插进锁定连接。让服务端看到"用户正活跃在
+// 战报页",保持供报模式、连接不转冷。cmd 模板不存在就跳过。
+func compInjectUI(h uintptr, addr []byte, st *state, cmd uint32) {
+	st.mu.Lock()
+	if !st.compReady || st.liveHdr == nil || st.outIP == nil || st.outTCP == nil || st.uiTpl == nil {
+		st.mu.Unlock()
+		return
+	}
+	tpl := st.uiTpl[cmd]
+	if len(tpl) < frameHeaderSize {
+		st.mu.Unlock()
+		return
+	}
+	hdr := append([]byte(nil), st.liveHdr...)
+	ip := append([]byte(nil), st.outIP...)
+	tcp := append([]byte(nil), st.outTCP...)
+	st.compSeq++
+	appSeq := st.compSeq
+	st.compTS += uint32(envMs("STZB_TS_STEP", 22))
+	ts := st.compTS
+	insertSeq := st.clientEnd + st.shift
+	ack := st.clientAck
+	if st.compSrvSeeded {
+		ack = st.compSrvAck
+	}
+	nativeFrontier := st.clientEnd
+	oldKey := byte(binary.BigEndian.Uint32(tpl[52:56]) & 0xff)
+	newKey := byte(ts & 0xff)
+	plainLen := len(tpl) - frameHeaderSize
+	frame := make([]byte, frameHeaderSize+plainLen)
+	copy(frame, hdr[:frameHeaderSize]) // 当前连接 token/头(含 [56]=0x05)
+	binary.BigEndian.PutUint32(frame[0:4], uint32(len(frame)-4))
+	binary.BigEndian.PutUint32(frame[44:48], cmd)
+	binary.BigEndian.PutUint32(frame[48:52], appSeq)
+	binary.BigEndian.PutUint32(frame[52:56], ts)
+	for i := 0; i < plainLen; i++ { // 载荷:模板明文(解旧 ts)再按新 ts 异或
+		frame[frameHeaderSize+i] = (tpl[frameHeaderSize+i] ^ oldKey) ^ newKey
+	}
+	st.shift += uint32(len(frame))
+	st.shiftPts = append(st.shiftPts, shiftPt{end: insertSeq + uint32(len(frame)), cum: st.shift})
+	st.compInsPts = append(st.compInsPts, shiftPt{end: nativeFrontier, cum: st.shift})
+	st.mu.Unlock()
+
+	pkt := wrapFrame(ip, tcp, frame, insertSeq, ack)
+	if pkt == nil || !sendDivert(h, pkt, st.sendAddr(addr)) {
+		st.mu.Lock()
+		if st.shift >= uint32(len(frame)) {
+			st.shift -= uint32(len(frame))
+		}
+		if n := len(st.shiftPts); n > 0 {
+			st.shiftPts = st.shiftPts[:n-1]
+		}
+		if n := len(st.compInsPts); n > 0 {
+			st.compInsPts = st.compInsPts[:n-1]
+		}
+		st.mu.Unlock()
+		return
+	}
+	rememberInjected(frame)
+	if compDbg {
+		compTrace(fmt.Sprintf("UIKEEP inject cmd=%d insertSeq=%d appseq=%d len=%d", cmd, insertSeq, appSeq, len(frame)))
+	}
+}
+
 func compInbound(h uintptr, pkt, addr []byte, st *state) {
 	if len(pkt) < 40 || pkt[0]>>4 != 4 {
 		sendDivertIn(h, pkt, st.sendAddr(addr))
@@ -2182,7 +2444,16 @@ func compInbound(h uintptr, pkt, addr []byte, st *state) {
 		st.mu.Lock()
 		st.compFeedInbound(inSeq, body) // 按 seq 排序
 		raws := st.compParseStream()    // 从有序流逐帧取出 92 回包
+		// 非 92 服务端推送帧(5028/2100/2200/694 等)逐个发 90009 签收其 msgID。
+		// 竞品实证:服务端穿插推这些帧、每个要签收,不签就停发下一页(= 答1个就停的真因)。
+		srvAcks := st.pendingServerAcks
+		st.pendingServerAcks = nil
 		st.mu.Unlock()
+		if !compShadow {
+			for _, mid := range srvAcks {
+				compSendAck(h, addr, st, mid)
+			}
+		}
 		for _, raw := range raws {
 			if len(raw) < 12 {
 				continue
@@ -2225,7 +2496,7 @@ func compInbound(h uintptr, pkt, addr []byte, st *state) {
 					f.Close()
 				}
 			}
-			if !compShadow {
+			if !compShadow && os.Getenv("STZB_FENCE") != "1" {
 				go func(mid uint32) {
 					compSendAck(h, addr, st, mid)
 					if d := envMs("STZB_NEXT_MS", 120); d > 0 {
@@ -2233,6 +2504,9 @@ func compInbound(h uintptr, pkt, addr []byte, st *state) {
 					}
 					compInject(h, addr, st)
 				}(msgID)
+			} else if os.Getenv("STZB_FENCE") == "1" {
+				// 围栏模式:解页后只补签收(保活),下一次注入由 fence 驱动按节奏推进。
+				go compSendAck(h, addr, st, msgID)
 			}
 		}
 	}
@@ -2248,13 +2522,68 @@ func compInbound(h uintptr, pkt, addr []byte, st *state) {
 			fixChecksums(pkt)
 		}
 	}
+	// 接管态:这条连接已被我方独占(客户端已 FIN 关掉它的 socket)。入向数据只喂解码器(上面已做),
+	// 绝不回放给客户端 OS——否则已关的 socket 会对"意外数据"回 RST、搅乱服务端连接(上次吞 FIN
+	// 翻车的根)。改由我方给服务端发纯 ACK,填补 ACK 真空(客户端已退场、不会再 ACK),
+	// 服务端数据永远有人签收、不卡重传。
+	st.mu.Lock()
+	taken := st.taken && st.outKey != 0 && dstPort == st.outKey
+	st.mu.Unlock()
+	if os.Getenv("STZB_TAKEOVER") == "1" && !compShadow && taken {
+		inFlags := byte(0)
+		if len(tcpIn) >= 14 {
+			inFlags = tcpIn[13]
+		}
+		if inFlags&0x04 != 0 { // 服务端 RST:影子连接真死,解除接管(放行 RST,下次客户端 92 重锁)
+			st.mu.Lock()
+			st.taken = false
+			st.mu.Unlock()
+			sendDivertIn(h, pkt, st.sendAddr(addr))
+			return
+		}
+		compSendServerAck(h, st, addr) // 我方替客户端给服务端发 ACK
+		return                         // 不回放给客户端 OS(隔离)
+	}
 	sendDivertIn(h, pkt, st.sendAddr(addr))
+}
+
+// compSendServerAck 在接管的影子连接上,替已退场的客户端给服务端发一个纯 ACK(len=0),
+// ack=服务端已收水位(compSrvAck),seq=我方当前注入前沿。填补"客户端不再 ACK"的真空,
+// 让服务端的报表数据永远有人签收、不会重传卡死。
+func compSendServerAck(h uintptr, st *state, addr []byte) {
+	st.mu.Lock()
+	if st.outIP == nil || st.outTCP == nil {
+		st.mu.Unlock()
+		return
+	}
+	ip := append([]byte(nil), st.outIP...)
+	tcp := append([]byte(nil), st.outTCP...)
+	seq := st.clientEnd + st.shift
+	ack := st.clientAck
+	if st.compSrvSeeded {
+		ack = st.compSrvAck
+	}
+	st.mu.Unlock()
+	pkt := wrapFrame(ip, tcp, nil, seq, ack) // 空 frame = 纯 TCP header
+	if pkt == nil {
+		return
+	}
+	// 纯 ACK(清掉 wrapFrame 默认的 PSH 位)
+	ihl := len(ip)
+	if len(pkt) >= ihl+14 {
+		pkt[ihl+13] = 0x10
+		fixChecksums(pkt)
+	}
+	sendDivert(h, pkt, st.sendAddr(addr))
 }
 
 // compWatchdog：单帧在途但久无回包 → 重发。影子模式不重发（打不中的重发只会拖垮连接）。
 func compWatchdog(h uintptr, addr []byte, st *state) {
 	if compShadow {
 		return
+	}
+	if os.Getenv("STZB_ONESHOT") == "1" {
+		return // 单发静默：不重发，纯被动接收服务端突发
 	}
 	st.mu.Lock()
 	stuck := st.compReady && st.compWaitReply && !st.compLastAt.IsZero() &&
@@ -2363,36 +2692,31 @@ func wrapFrame(ipHdr, tcpHdr, frame []byte, seq, ack uint32) []byte {
 	return pkt
 }
 
-func (st *state) collect(body []byte) {
-	// 只有不在帧中间时才认新帧头，否则续段里偶然出现的 0x5c 会被当成新帧。
-	if st.expectLen == 0 && len(body) >= 12 && binary.BigEndian.Uint32(body[4:8]) == 92 {
-		total := int(binary.BigEndian.Uint32(body[0:4])) + 4
-		if total > frameHeaderSize && total <= 1<<21 {
-			st.buf = append(st.buf[:0], body...)
-			st.expectLen = total
-			return
-		}
-	}
-	if st.expectLen > 0 && len(st.buf) < st.expectLen {
-		room := st.expectLen - len(st.buf)
-		if room > len(body) {
-			room = len(body)
-		}
-		st.buf = append(st.buf, body[:room]...)
+// collect 把入向段按 TCP seq 重组成有序流，再用 92+zlib 锚点取出其中所有完整 92 页入队。
+// 这与 comp 模式的入向解包同源（compFeedInbound + compParseStream），彻底解决旧版
+// 「只认段开头单帧、段内多帧只取一帧、帧头跨段/跟在非 92 帧后就整页丢失」的丢页问题。
+func (st *state) collect(seq uint32, body []byte) {
+	st.compFeedInbound(seq, body)
+	if pgs := st.compParseStream(); len(pgs) > 0 {
+		st.pageRaws = append(st.pageRaws, pgs...)
 	}
 }
 
+// takePage 从页队列弹出一页（原始压缩帧 → 解压后的页 + msgID）。一个入向包里取不完的页
+// 留在队列里，由后续入向包继续弹出，不丢。
 func (st *state) takePage() (bool, []byte, uint32) {
-	if st.expectLen == 0 || len(st.buf) < st.expectLen {
-		return false, nil, 0
+	for len(st.pageRaws) > 0 {
+		raw := st.pageRaws[0]
+		st.pageRaws = st.pageRaws[1:]
+		if len(raw) < 12 {
+			continue
+		}
+		if st.pages < 3 {
+			os.WriteFile(fmt.Sprintf(`C:\Users\User\Desktop\moneyyyy\wd\page_%d.bin`, st.pages), inflate(raw), 0644)
+		}
+		return true, inflate(raw), binary.BigEndian.Uint32(raw[8:12])
 	}
-	raw := append([]byte(nil), st.buf[:st.expectLen]...)
-	st.buf = st.buf[:0]
-	st.expectLen = 0
-	if st.pages < 3 {
-		os.WriteFile(fmt.Sprintf(`C:\Users\User\Desktop\moneyyyy\wd\page_%d.bin`, st.pages), inflate(raw), 0644)
-	}
-	return true, inflate(raw), binary.BigEndian.Uint32(raw[8:12])
+	return false, nil, 0
 }
 
 func inflate(raw []byte) []byte {
@@ -2711,12 +3035,74 @@ func sendDivertIn(h uintptr, pkt, addr []byte) bool {
 	return r != 0
 }
 
+// ===== 纯抓包透传(STZB_CAPTURE=<path>):把每个 8001 包原样落成经典 .pcap(linktype=RAW IP),
+// 同时原样转发,不做任何修改/注入。用于抓"竞品正在自驱"的双向字节流,和我方 trace 并排比。
+var capFile *os.File
+var capBuf *bufio.Writer
+var capMu sync.Mutex
+var captureOnly = os.Getenv("STZB_CAPTURE") != ""
+
+func capInit() {
+	p := os.Getenv("STZB_CAPTURE")
+	if p == "" {
+		return
+	}
+	f, err := os.Create(p)
+	if err != nil {
+		fmt.Printf("[cap] 打不开抓包文件 %s: %v\n", p, err)
+		return
+	}
+	// 大缓冲写:爆发时(大量 1452 报表帧)不每包落盘,避免 SNIFF 队列溢出丢包。
+	capBuf = bufio.NewWriterSize(f, 1<<20)
+	hdr := make([]byte, 24)
+	binary.LittleEndian.PutUint32(hdr[0:], 0xa1b2c3d4)
+	binary.LittleEndian.PutUint16(hdr[4:], 2)
+	binary.LittleEndian.PutUint16(hdr[6:], 4)
+	binary.LittleEndian.PutUint32(hdr[16:], 262144)
+	binary.LittleEndian.PutUint32(hdr[20:], 101) // LINKTYPE_RAW
+	capBuf.Write(hdr)
+	capFile = f
+	fmt.Printf("[cap] 纯抓包(SNIFF+缓冲)已开:落盘 %s\n", p)
+	// 定时 flush,保证不丢最后一截
+	go func() {
+		for range time.Tick(500 * time.Millisecond) {
+			capMu.Lock()
+			if capBuf != nil {
+				capBuf.Flush()
+			}
+			capMu.Unlock()
+		}
+	}()
+}
+
+func capWrite(pkt []byte) {
+	if capBuf == nil || len(pkt) == 0 {
+		return
+	}
+	capMu.Lock()
+	rec := make([]byte, 16)
+	now := time.Now()
+	binary.LittleEndian.PutUint32(rec[0:], uint32(now.Unix()))
+	binary.LittleEndian.PutUint32(rec[4:], uint32(now.Nanosecond()/1000))
+	binary.LittleEndian.PutUint32(rec[8:], uint32(len(pkt)))
+	binary.LittleEndian.PutUint32(rec[12:], uint32(len(pkt)))
+	capBuf.Write(rec)
+	capBuf.Write(pkt)
+	capMu.Unlock()
+}
+
 func openDivert(filter string) (uintptr, error) {
 	f, err := syscall.BytePtrFromString(filter)
 	if err != nil {
 		return 0, err
 	}
-	h, _, callErr := procOpen.Call(uintptr(unsafe.Pointer(f)), 0, 0, 0)
+	// 纯抓包用 SNIFF 标志(0x0001):只复制、不拦截,原包照常流过协议栈,
+	// 不转发也不干扰竞品自己的 WinDivert 注入(否则双拦截→重包/丢包打架)。
+	var flags uintptr
+	if captureOnly {
+		flags = 0x0001 // WINDIVERT_FLAG_SNIFF
+	}
+	h, _, callErr := procOpen.Call(uintptr(unsafe.Pointer(f)), 0, 0, flags)
 	if h == 0 || h == ^uintptr(0) {
 		return 0, callErr
 	}
