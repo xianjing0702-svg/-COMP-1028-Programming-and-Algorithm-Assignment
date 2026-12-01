@@ -1,0 +1,7 @@
+# 私钥：绝对不能提交。泄露 = 任何人都能自己发卡。
+license_private_key.b64
+*.b64
+
+# 签发出来的卡号文件
+cards*.txt
+*.cards.txt
