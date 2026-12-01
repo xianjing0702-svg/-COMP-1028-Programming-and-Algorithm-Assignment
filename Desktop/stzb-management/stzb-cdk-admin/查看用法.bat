@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
 cd /d "%~dp0"
-cdkgen.exe help
+"%~dp0cdkgen.exe" help
 echo.
 pause

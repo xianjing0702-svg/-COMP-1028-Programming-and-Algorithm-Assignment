@@ -2,21 +2,21 @@
 chcp 65001 >nul
 cd /d "%~dp0"
 echo ==========================================
-echo        STZB v3 发卡工具
+echo         STZB v3 License Card Generator
 echo ==========================================
 echo.
-echo 可用功能：book battlecall chat mumu-automation ops-tools tile-info
-echo （全部功能直接输入 all）
+echo Features: book  battlecall  chat  mumu-automation  ops-tools  tile-info
+echo (type "all" for every feature)
 echo.
-set /p FEATURES=功能(逗号分隔或 all)[默认 all]:
+set /p FEATURES=Features (comma list or all) [default all]:
 if "%FEATURES%"=="" set FEATURES=all
-set /p DAYS=有效天数[默认 365]:
+set /p DAYS=Valid days [default 365]:
 if "%DAYS%"=="" set DAYS=365
-set /p COUNT=张数[默认 1]:
+set /p COUNT=Count [default 1]:
 if "%COUNT%"=="" set COUNT=1
 echo.
-cdkgen.exe issue -features %FEATURES% -days %DAYS% -count %COUNT% -out cards.txt
+"%~dp0cdkgen.exe" issue -features %FEATURES% -days %DAYS% -count %COUNT% -out "%~dp0cards.txt"
 echo.
-echo （卡号同时已写入 cards.txt）
+echo (cards are also saved to cards.txt)
 echo.
 pause
