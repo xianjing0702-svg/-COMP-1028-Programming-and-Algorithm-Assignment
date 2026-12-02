@@ -12,6 +12,8 @@ int main(void){
     Collection collection;
     init_collection(&collection);
     load_collection(&collection,"manifest.txt","documents");
+    printf("Enter search query: ");
+    fflush(stdout);
     char *input = take_user_input();
     int select = 0;
     do{
