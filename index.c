@@ -5,16 +5,55 @@
 #include <ctype.h>
 
 
-static int find_term(const InvertedIndex *index, const char *term) 
+static int find_term(const InvertedIndex *index, const char *term)
 {
-    for (size_t i = 0; i < index->count; i++) 
+    for (size_t i = 0; i < index->count; i++)
     {
-        if (strcmp(index->entries[i].term, term) == 0) 
+        if (strcmp(index->entries[i].term, term) == 0)
         {
             return (int)i;
         }
     }
     return -1;
+}
+
+// Split a query into distinct lowercase alphanumeric words. Returns the count.
+static int split_query(const char *query, char words[][64], int max)
+{
+    int count = 0;
+    size_t pos = 0;
+    char buffer[64];
+
+    for (size_t i = 0; ; i++)
+    {
+        unsigned char ch = (unsigned char)query[i];
+        if (isalnum(ch))
+        {
+            if (pos < 63)
+            {
+                buffer[pos++] = (char)tolower(ch);
+            }
+        }
+        else
+        {
+            if (pos > 0)
+            {
+                buffer[pos] = '\0';
+                int dup = 0;
+                for (int k = 0; k < count; k++)
+                {
+                    if (strcmp(words[k], buffer) == 0) { dup = 1; break; }
+                }
+                if (!dup && count < max)
+                {
+                    strcpy(words[count++], buffer);
+                }
+                pos = 0;
+            }
+            if (ch == '\0') break;
+        }
+    }
+    return count;
 }
 
 static int add_document_id(IndexEntry *entry, int document_id) 
@@ -297,6 +336,84 @@ void search_two(const InvertedIndex *index, const char *query)
     {
         printf("No documents contain both '%s' and '%s'.\n", word1, word2);
     }
+}
+
+void search_or(const InvertedIndex *index, const char *query)
+{
+    if (index == NULL || query == NULL)
+    {
+        printf("Invalid search query.\n");
+        return;
+    }
+
+    char words[16][64];
+    int nwords = split_query(query, words, 16);
+
+    if (nwords == 0)
+    {
+        printf("Please enter at least one word to search.\n");
+        return;
+    }
+
+    // Union of the posting lists: collect each matching document id once
+    int *seen = NULL;
+    size_t seen_count = 0;
+    size_t seen_capacity = 0;
+
+    for (int w = 0; w < nwords; w++)
+    {
+        int e = find_term(index, words[w]);
+        if (e < 0)
+        {
+            continue;
+        }
+
+        const IndexEntry *entry = &index->entries[e];
+        for (size_t d = 0; d < entry->document_count; d++)
+        {
+            int id = entry->document_ids[d];
+
+            int dup = 0;
+            for (size_t s = 0; s < seen_count; s++)
+            {
+                if (seen[s] == id) { dup = 1; break; }
+            }
+            if (dup)
+            {
+                continue;
+            }
+
+            if (seen_count == seen_capacity)
+            {
+                size_t new_capacity = (seen_capacity == 0) ? 16 : seen_capacity * 2;
+                int *tmp = realloc(seen, new_capacity * sizeof(int));
+                if (tmp == NULL)
+                {
+                    free(seen);
+                    printf("Memory allocation failed.\n");
+                    return;
+                }
+                seen = tmp;
+                seen_capacity = new_capacity;
+            }
+            seen[seen_count++] = id;
+        }
+    }
+
+    if (seen_count == 0)
+    {
+        printf("No documents found for your query.\n");
+        free(seen);
+        return;
+    }
+
+    printf("Documents containing any of the query words:\n");
+    for (size_t s = 0; s < seen_count; s++)
+    {
+        printf("Document ID: %d\n", seen[s]);
+    }
+
+    free(seen);
 }
 
 void free_index(InvertedIndex *index)

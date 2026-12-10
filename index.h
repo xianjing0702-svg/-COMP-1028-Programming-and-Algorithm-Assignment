@@ -37,6 +37,10 @@ void search_index(const InvertedIndex *index, const char *query);
 void search_two(const InvertedIndex *index, const char *query);
 
 
+// Search for documents that contain ANY of the query words (Boolean OR search)
+void search_or(const InvertedIndex *index, const char *query);
+
+
 void free_index(InvertedIndex *index);
 
 #endif
