@@ -51,6 +51,7 @@ int main(void){
     for (int method = 1; method <= 2; method++) {
         if (select != 3 && select != method) continue;
         start = clock();
+        // Each posting gives the stored frequency for one matching document.
         if (method == 1) {
             for (size_t j = 0; j < inp_data.tokens.count; j++) {
                 if (!inp_data.weight[j]) continue;
@@ -113,6 +114,7 @@ char* take_user_input(){
 
 static size_t sort_matching_scores(SearchDocData data[], size_t count, int ascending)
 {
+    // Move positive scores to the front so unmatched documents never enter the sort.
     size_t matches = 0;
     for (size_t i = 0; i < count; i++) {
         if (data[i].score <= 0) continue;
@@ -120,6 +122,7 @@ static size_t sort_matching_scores(SearchDocData data[], size_t count, int ascen
         data[matches++] = data[i];
         data[i] = temp;
     }
+    // Insertion sort uses the requested score order and breaks ties by ascending ID.
     for (size_t i = 1; i < matches; i++) {
         SearchDocData current = data[i];
         size_t j = i;
