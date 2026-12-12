@@ -1,7 +1,7 @@
 #ifndef SEARCH_H
 #define SEARCH_H
 
-#include "document.h"
+#include "index.h"
 #include "tokenizer.h"
 #include <stdbool.h>
 
@@ -9,12 +9,12 @@ typedef struct SearchDocData{
     const Document *document;  // pointing to existing document from document.h
     TokenList tokens;  // tokenized text that will be initialized within load_document_linear_search function
     int matched;  // number of exact match of words
-    int score; // currently not used
+    int score; // sum of weighted query-term contributions
 }SearchDocData;
 
 typedef struct SearchInpData{
     TokenList tokens;  // tokenized text of user input , initialized from load_userinput_linear_search
-    int *weight;  // currently not used
+    int *weight;  // rarity weight for each query token; duplicate tokens get zero
 }SearchInpData;
 
 // Initialized documents return true on success and false otherwise
@@ -24,7 +24,7 @@ bool load_documents_linear_search(const Collection *col, SearchDocData *doc_data
 
 // Initialize user input and tokenized it, return true on success and false otherwise
 // Take 2 parameter, String of user input and SearchInpData to initialize it and store its tokens
-bool load_userinput_linear_search(const char *input, SearchInpData *data);
+bool load_userinput_linear_search(const char *input, SearchInpData *data, const InvertedIndex *index, size_t count);
 
 // Must call at the end of the program to cleanup every data that have been created
 // Take 3 parameter, collection to determine number of document to be clean and SearchDocData and SearchInpData to cleanup
