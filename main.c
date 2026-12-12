@@ -6,12 +6,12 @@
 #include "search.h"
 
 char* take_user_input();
-void bubble_sort(SearchDocData data[], size_t count);
+static size_t sort_matching_scores(SearchDocData data[], size_t count, int ascending);
 
 int main(void){
     Collection collection;
     init_collection(&collection);
-    load_collection(&collection,"manifest.txt","documents");
+    if (!load_collection(&collection,"manifest.txt","documents")) return 1;
     printf("Enter search query: ");
     fflush(stdout);
     char *input = take_user_input();
@@ -26,7 +26,11 @@ int main(void){
             printf("Invalid Input.\n\n");
     }while(select < 1 || select > 3);
 
-    time_t startI,startL,endI,endL;
+    int order = 1;
+    printf("Sort scores: 1. Highest first  2. Lowest first\n");
+    fflush(stdout);
+    if (scanf("%d", &order) != 1) order = 1;
+    clock_t start, end;
 
     // Initialize index
     InvertedIndex index;
@@ -39,54 +43,39 @@ int main(void){
     // Initialize linear search
     SearchDocData doc_data[collection.count];
     SearchInpData inp_data;
-    if(!(load_documents_linear_search(&collection,doc_data) && load_userinput_linear_search(input,&inp_data))){
+    if(!(load_documents_linear_search(&collection,doc_data) && load_userinput_linear_search(input,&inp_data,&index,collection.count))){
         fprintf(stderr,"Failed to build linear search\n");
         return 1;
     }
 
-    switch(select){
-        case 1:{
-            startI = clock();
-            search_index(&index,input);
-            endI = clock();
-            printf("Time used Inverted Index: %lf\n",((double)(endI)-startI)/CLOCKS_PER_SEC);
-            break;
-        }
-        case 2:{
-            startL = clock();
-            linear_search(doc_data,&inp_data,collection.count);
-            endL = clock();
-            printf("Time used Linear Search: %lf\n",((double)(endL)-startL)/CLOCKS_PER_SEC);
-            bubble_sort(doc_data,collection.count);
-            for(int i=0; i < 1001; i++){
-                printf("%d",doc_data[i].score);
+    for (int method = 1; method <= 2; method++) {
+        if (select != 3 && select != method) continue;
+        start = clock();
+        if (method == 1) {
+            for (size_t j = 0; j < inp_data.tokens.count; j++) {
+                if (!inp_data.weight[j]) continue;
+                const IndexEntry *entry = lookup_term(&index, inp_data.tokens.tokens[j]);
+                for (size_t p = 0; p < entry->document_count; p++) {
+                    const Document *doc = get_document(&collection, entry->document_ids[p]);
+                    if (doc) doc_data[doc - collection.documents].score +=
+                        term_score(entry->frequencies[p], inp_data.weight[j]);
+                }
             }
-            puts("");
-            for(int i=0; i < 5; i++){
-                printf("id: %d, score: %d\n",doc_data[i].document->id,doc_data[i].score);
-            }
-            break;
+        } else {
+            linear_search(doc_data, &inp_data, collection.count);
         }
-        case 3:{
-            startI = clock();
-            search_index(&index,input);
-            endI  = clock();
-
-            startL = clock();
-            linear_search(doc_data,&inp_data,collection.count);
-            endL = clock();
-
-            printf("Time used Inverted Index: %lf\n",((double)(endI)-startI)/CLOCKS_PER_SEC);
-            printf("Time used Linear Search: %lf\n",((double)(endL)-startL)/CLOCKS_PER_SEC);
-            break;
-        }
-        default : break;
+        end = clock();
+        printf("%s search (%.6f s)\n", method == 1 ? "Indexed" : "Linear",
+               (double)(end - start) / CLOCKS_PER_SEC);
+        size_t matches = sort_matching_scores(doc_data, collection.count, order == 2);
+        if (!matches) puts("No matching documents.");
+        for (size_t i = 0; i < matches && i < 5; i++)
+            printf("id: %d, score: %d\n", doc_data[i].document->id, doc_data[i].score);
     }
-
     free(input);
+    clean_linear_search_data(&collection,doc_data,&inp_data);
     free_collection(&collection);
     free_index(&index);
-    clean_linear_search_data(&collection,doc_data,&inp_data);
     return 0;
 }
 
@@ -122,15 +111,26 @@ char* take_user_input(){
     return buffer;
 }
 
-void bubble_sort(SearchDocData data[], size_t count){
-    for(int i=0; i < count ; i++){
-        for(int j= i + 1; j < count; j++){
-            if(data[i].score < data[j].score){
-                SearchDocData temp;
-                temp = data[i];
-                data[i] = data[j];
-                data[j] = temp;
-            }
-        }
+static size_t sort_matching_scores(SearchDocData data[], size_t count, int ascending)
+{
+    size_t matches = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (data[i].score <= 0) continue;
+        SearchDocData temp = data[matches];
+        data[matches++] = data[i];
+        data[i] = temp;
     }
+    for (size_t i = 1; i < matches; i++) {
+        SearchDocData current = data[i];
+        size_t j = i;
+        while (j > 0) {
+            SearchDocData *prev = &data[j - 1];
+            int move = ascending ? prev->score > current.score : prev->score < current.score;
+            if (!move && !(prev->score == current.score && prev->document->id > current.document->id)) break;
+            data[j] = *prev;
+            j--;
+        }
+        data[j] = current;
+    }
+    return matches;
 }
