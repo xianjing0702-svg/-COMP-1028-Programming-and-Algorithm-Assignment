@@ -8,12 +8,14 @@
 void compare(SearchDocData *source,SearchInpData *target ){
     if(source == NULL || target == NULL)
         return;
+    // Reset each document so a second search cannot inherit the previous score.
     source->score = source->matched = 0;
     for (size_t j = 0; j < target->tokens.count; j++) {
         if (!target->weight[j]) continue;
         int frequency = 0;
         for (size_t i = 0; i < source->tokens.count; i++)
             if (strcmp(source->tokens.tokens[i], target->tokens.tokens[j]) == 0) frequency++;
+        // A term contributes one hit, but its frequency and rarity determine its points.
         source->matched += frequency > 0;
         source->score += term_score(frequency, target->weight[j]);
     }
@@ -55,6 +57,7 @@ bool load_userinput_linear_search(const char *input, SearchInpData *data, const 
         const char *term = data->tokens.tokens[j];
         const IndexEntry *entry = lookup_term(index, term);
         if (entry) data->weight[j] = term_weight(count, entry->document_count);
+        // Only the first occurrence of a query word keeps its weight.
         for (size_t k = 0; k < j; k++)
             if (strcmp(term, data->tokens.tokens[k]) == 0) data->weight[j] = 0;
     }
