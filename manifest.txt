@@ -1,4 +1,3 @@
-test.txt
 bbcsport/athletics/001.txt
 bbcsport/athletics/002.txt
 bbcsport/athletics/003.txt
