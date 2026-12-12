@@ -62,6 +62,7 @@ static int add_document_id(IndexEntry *entry, int document_id)
     {
         if (entry->document_ids[i] == document_id) 
         {
+            entry->frequencies[i]++;
             return 1;
         }
     }
@@ -75,9 +76,13 @@ static int add_document_id(IndexEntry *entry, int document_id)
             return 0;
         }
         entry->document_ids = new_ids;
+        int *freq = realloc(entry->frequencies, new_capacity * sizeof(int));
+        if (!freq) return 0;
+        entry->frequencies = freq;
         entry->document_capacity = new_capacity;
     }
 
+    entry->frequencies[entry->document_count] = 1;
     entry->document_ids[entry->document_count] = document_id;
     entry->document_count++;
     return 1;
@@ -114,11 +119,13 @@ static int add_term(InvertedIndex *index, const char *term, int document_id)
     strcpy(entry->term, term);
 
     entry->document_ids = NULL;
+    entry->frequencies = NULL;
     entry->document_count = 0;
     entry->document_capacity = 0;
 
     if (!add_document_id(entry, document_id)) 
     {
+        free(entry->document_ids);
         free(entry->term);
         entry->term = NULL;
         return 0;
@@ -195,56 +202,31 @@ int build_index(InvertedIndex *index, const Collection *collection)
     return 1;
 }
 
-void search_index(const InvertedIndex *index, const char *query) 
+const IndexEntry *lookup_term(const InvertedIndex *index, const char *term)
 {
-    if (index == NULL || query == NULL || query[0] == '\0') 
-    {
-        printf("Invalid search query.\n");
-        return;
-    }
+    int pos = find_term(index, term);
+    return pos < 0 ? NULL : &index->entries[pos];
+}
 
-    size_t length = strlen(query);
-    char *normalized_query = malloc(length + 1);
-    if (normalized_query == NULL) 
-    {
-        printf("Memory allocation failed.\n");
-        return;
+// Integer log weighting: each doubling adds one level.
+static int levels(size_t count)
+{
+    int result = 0;
+    while (count) {
+        result++;
+        count /= 2;
     }
+    return result;
+}
 
-    size_t position = 0;
-    for (size_t i = 0; i < length; i++)
-     {
-        unsigned char ch = (unsigned char)query[i];
-        if (isalnum(ch)) 
-        {
-            normalized_query[position++] = (char)tolower(ch);
-        }
-    }
-    normalized_query[position] = '\0';
+int term_weight(size_t documents, size_t document_frequency)
+{
+    return document_frequency ? levels(documents / document_frequency) : 0;
+}
 
-    if (position == 0) 
-    {
-        printf("No valid search term.\n");
-        free(normalized_query);
-        return;
-    }
-
-    int term_position = find_term(index, normalized_query);
-    if (term_position < 0) 
-    {
-        printf("No documents found for '%s'.\n", normalized_query);
-        free(normalized_query);
-        return;
-    }
-
-    const IndexEntry *entry = &index->entries[term_position];
-    printf("Documents containing '%s':\n", normalized_query);
-    for (size_t i = 0; i < entry->document_count; i++) 
-    {
-        printf("Document ID: %d\n", entry->document_ids[i]);
-    }
-
-    free(normalized_query);
+int term_score(int frequency, int weight)
+{
+    return levels((size_t)frequency) * weight;
 }
 
 void search_two(const InvertedIndex *index, const char *query)
@@ -425,6 +407,7 @@ void free_index(InvertedIndex *index)
 
     for (size_t i = 0; i < index->count; i++) 
     {
+        free(index->entries[i].frequencies);
         free(index->entries[i].term);
         free(index->entries[i].document_ids);
     }

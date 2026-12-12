@@ -8,11 +8,20 @@
  *   Bottom : status bar (document count / size / index terms)
  *
  * Build:
- *   gcc GUI.c document.c index.c tokenizer.c -o GUI.exe -mwindows -lcomctl32
+ *   windres GUI.rc -o GUI-res.o
+ *   gcc GUI-res.o GUI.c document.c index.c tokenizer.c -o GUI.exe -mwindows -lcomctl32 -lcomdlg32
  */
 
 #include <windows.h>
 #include <commctrl.h>
+#include <commdlg.h>
+#include <share.h>
+#define ID_SAVE 114
+#define ID_LIMIT 115
+#define ID_BATCH 116
+#define SCORE_COLUMN 4
+static HWND limit_box;
+static int score_ascending;
 #include <stdio.h>
 #include <string.h>
 #include <ctype.h>
@@ -53,6 +62,7 @@ static size_t g_bytes    = 0;
 static int   *g_id2idx = NULL;
 static int    g_maxid  = 0;
 
+static int *g_hits;
 static int   *g_scores = NULL;
 static int   *g_rank_pos = NULL;
 static size_t g_result_count = 0;
@@ -119,8 +129,9 @@ static int gui_find_term(const char *term)
     return -1;
 }
 
-static int word_in_text(const char *text, const char *word)
+static int word_frequency(const char *text, const char *word)
 {
+    int frequency = 0;
     size_t i = 0, wlen = strlen(word);
     while (text[i] != '\0')
     {
@@ -133,39 +144,53 @@ static int word_in_text(const char *text, const char *word)
                 int match = 1;
                 for (size_t k = 0; k < wlen; k++)
                     if (tolower((unsigned char)text[start + k]) != word[k]) { match = 0; break; }
-                if (match) return 1;
+                if (match) frequency++;
             }
         }
         else i++;
     }
-    return 0;
+    return frequency;
 }
 
 static void rank_inverted(char words[][WORD_LEN], int nwords)
 {
-    for (size_t i = 0; i < g_col.count; i++) g_scores[i] = 0;
+    for (size_t i = 0; i < g_col.count; i++) g_scores[i] = g_hits[i] = 0;
     for (int w = 0; w < nwords; w++)
     {
         int e = gui_find_term(words[w]);
         if (e < 0) continue;
         IndexEntry *en = &g_idx.entries[e];
+        int weight = term_weight(g_col.count, en->document_count);
         for (size_t d = 0; d < en->document_count; d++)
         {
             int id = en->document_ids[d];
-            if (id >= 0 && id <= g_maxid && g_id2idx[id] >= 0) g_scores[g_id2idx[id]]++;
+            if (id >= 0 && id <= g_maxid && g_id2idx[id] >= 0) {
+                g_hits[g_id2idx[id]]++;
+                g_scores[g_id2idx[id]] += term_score(en->frequencies[d], weight);
+            }
         }
     }
 }
 
 static void rank_linear(char words[][WORD_LEN], int nwords)
 {
+    int weights[MAX_WORDS];
+    for (int w = 0; w < nwords; w++) {
+        const IndexEntry *entry = lookup_term(&g_idx, words[w]);
+        weights[w] = entry ? term_weight(g_col.count, entry->document_count) : 0;
+    }
     for (size_t i = 0; i < g_col.count; i++)
     {
         int score = 0;
+        g_hits[i] = 0;
         const char *text = g_col.documents[i].text;
         if (text != NULL)
             for (int w = 0; w < nwords; w++)
-                if (word_in_text(text, words[w])) score++;
+            {
+                int frequency = word_frequency(text, words[w]);
+                g_hits[i] += frequency > 0;
+                score += term_score(frequency, weights[w]);
+            }
         g_scores[i] = score;
     }
 }
@@ -174,7 +199,71 @@ static void rank_linear(char words[][WORD_LEN], int nwords)
 /* preview                                                             */
 /* ------------------------------------------------------------------ */
 
-static void preview_doc(int pos)
+static char last_query[256], last_terms[MAX_WORDS][WORD_LEN];
+static int last_all;
+static HWND save_button;
+
+// Built from the last submitted query so edits and benchmarks cannot change a report.
+static int explain_score(int pos, char details[4096])
+{
+    int total = 0;
+    size_t used = 0;
+    details[0] = 0;
+    for (int w = 0; w < g_last_words; w++) {
+        const IndexEntry *entry = lookup_term(&g_idx, last_terms[w]);
+        if (!entry) continue;
+        for (size_t d = 0; d < entry->document_count; d++) {
+            if (entry->document_ids[d] != g_col.documents[pos].id) continue;
+            int frequency = entry->frequencies[d];
+            int weight = term_weight(g_col.count, entry->document_count);
+            int points = term_score(frequency, weight);
+            total += points;
+            used += sprintf(details + used,
+                "  %s (%d occurrences): weight %d x multiplier %d = %d\r\n",
+                last_terms[w], frequency, weight, term_score(frequency, 1), points);
+            break;
+        }
+    }
+    return total;
+}
+
+static int write_search_timings(FILE *file);
+
+static void save_report(HWND owner)
+{
+    if (!g_last_words) return;
+    wchar_t path[MAX_PATH] = L"report.txt";
+    OPENFILENAMEW dialog = {0};
+    dialog.lStructSize = sizeof dialog;
+    dialog.hwndOwner = owner;
+    dialog.lpstrFilter = L"Text report (*.txt)\0*.txt\0";
+    dialog.lpstrFile = path;
+    dialog.nMaxFile = MAX_PATH;
+    dialog.lpstrDefExt = L"txt";
+    dialog.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetSaveFileNameW(&dialog)) return;
+    FILE *file = _wfopen(path, L"wb");
+    int ok = 0;
+    if (file) {
+        fprintf(file, "Query: %s\r\nMethod: Inverted index (%s)\r\nMatches: %zu\r\n",
+                last_query, last_all ? "All" : "Any", g_result_count);
+        int timed = write_search_timings(file);
+        for (size_t r = 0; r < g_result_count; r++) {
+            int pos = g_rank_pos[r];
+            const Document *doc = &g_col.documents[pos];
+            char details[4096];
+            int score = explain_score(pos, details);
+            fprintf(file, "\r\n%zu. %s (ID %d) - Score %d\r\n%s",
+                    r + 1, doc->filename, doc->id, score, details);
+        }
+        ok = timed && !ferror(file);
+        if (fclose(file) != 0) ok = 0;
+    }
+    MessageBox(owner, ok ? "Report saved." : "Could not write the complete report.",
+               "Save Report", MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONERROR));
+}
+
+static void preview_doc(int pos, int show_score)
 {
     if (pos < 0 || (size_t)pos >= g_col.count) return;
     const Document *doc = &g_col.documents[pos];
@@ -191,10 +280,12 @@ static void preview_doc(int pos)
 
     size_t n = strlen(text);
     if (n > 60000) n = 60000;
-    char *buf = (char *)malloc(n * 2 + 1);
+    char details[4096] = "";
+    int score = show_score ? explain_score(pos, details) : 0;
+    char *buf = malloc(n * 2 + strlen(details) + 100);
     if (buf == NULL) { SetWindowText(g_preview, text); return; }
 
-    size_t o = 0;
+    size_t o = show_score ? (size_t)sprintf(buf, "Score: %d\r\n%s\r\n", score, details) : 0;
     for (size_t i = 0; i < n; i++)
     {
         if (text[i] == '\n' && (i == 0 || text[i - 1] != '\r')) buf[o++] = '\r';
@@ -209,54 +300,81 @@ static void preview_doc(int pos)
 /* search                                                              */
 /* ------------------------------------------------------------------ */
 
-static void do_search(void)
+static int compare_positions(const void *left, const void *right)
 {
-    char query[256];
-    char words[MAX_WORDS][WORD_LEN];
+    int a = *(const int *)left, b = *(const int *)right;
+    if (g_scores[a] != g_scores[b]) return g_scores[a] > g_scores[b] ? -1 : 1;
+    int x = g_col.documents[a].id, y = g_col.documents[b].id;
+    return (x > y) - (x < y);
+}
 
-    if (!g_ready) return;
-    GetWindowText(g_search, query, sizeof(query));
+static int compare_positions_ascending(const void *left, const void *right)
+{
+    int a = *(const int *)left, b = *(const int *)right;
+    if (g_scores[a] != g_scores[b]) return g_scores[a] < g_scores[b] ? -1 : 1;
+    return compare_positions(left, right);
+}
 
-    int nwords = parse_query(query, words);
-    g_last_words = nwords;
-    ListView_DeleteAllItems(g_reslist);
-    g_result_count = 0;
-
-    if (nwords == 0)
-    {
-        SetWindowText(g_reslbl, "RESULTS   -   0 matches");
-        return;
-    }
-
-    rank_inverted(words, nwords);
-
-    /* OR (Any) keeps docs with >= 1 word; AND (All) needs every distinct word */
-    int mode = (int)SendMessage(g_mode, CB_GETCURSEL, 0, 0);
-    int need = (mode == 1) ? nwords : 1;
-
+static size_t collect_ranked(int *positions, int required_hits)
+{
+    size_t count = 0;
     for (size_t i = 0; i < g_col.count; i++)
-        if (g_scores[i] >= need) g_rank_pos[g_result_count++] = (int)i;
+        if (g_hits[i] >= required_hits) positions[count++] = (int)i;
+    qsort(positions, count, sizeof *positions, compare_positions);
+    return count;
+}
 
-    /* sort by score desc */
-    for (size_t a = 0; a < g_result_count; a++)
-    {
-        size_t best = a;
-        for (size_t b = a + 1; b < g_result_count; b++)
-            if (g_scores[g_rank_pos[b]] > g_scores[g_rank_pos[best]]) best = b;
-        int t = g_rank_pos[a]; g_rank_pos[a] = g_rank_pos[best]; g_rank_pos[best] = t;
+static int write_search_timings(FILE *file)
+{
+    LARGE_INTEGER hz, start, end;
+    int *positions = malloc(g_col.count * sizeof *positions);
+    if (!positions || !QueryPerformanceFrequency(&hz)) {
+        free(positions);
+        return 0;
     }
+
+    int required_hits = last_all ? g_last_words : 1;
+    QueryPerformanceCounter(&start);
+    rank_linear(last_terms, g_last_words);
+    collect_ranked(positions, required_hits);
+    QueryPerformanceCounter(&end);
+    double linear_ms = 1000.0 * (end.QuadPart - start.QuadPart) / hz.QuadPart;
+
+    QueryPerformanceCounter(&start);
+    rank_inverted(last_terms, g_last_words);
+    collect_ranked(positions, required_hits);
+    QueryPerformanceCounter(&end);
+    double indexed_ms = 1000.0 * (end.QuadPart - start.QuadPart) / hz.QuadPart;
+    free(positions);
+
+    return fprintf(file, "Search timing (one run each at export, including scoring, filtering and sorting)\r\n"
+                         "Inverted index search: %.6f ms\r\nLinear search: %.6f ms\r\n",
+                   indexed_ms, linear_ms) >= 0;
+}
+
+static void show_sorted_results(void)
+{
+
+    qsort(g_rank_pos, g_result_count, sizeof *g_rank_pos,
+          score_ascending ? compare_positions_ascending : compare_positions);
+    ListView_DeleteAllItems(g_reslist);
+    SetWindowText(g_preview, "");
+    SetWindowText(g_prevlbl, "PREVIEW");
+    int choice = (int)SendMessage(limit_box, CB_GETCURSEL, 0, 0);
+    size_t limit = choice == 0 ? 5 : choice == 1 ? 10 : g_result_count;
+    size_t shown = g_result_count < limit ? g_result_count : limit;
 
     /* look up each query word's index entry once (for the Matched column) */
     int wentry[MAX_WORDS];
-    for (int w = 0; w < nwords; w++) wentry[w] = gui_find_term(words[w]);
+    for (int w = 0; w < g_last_words; w++) wentry[w] = gui_find_term(last_terms[w]);
 
-    for (size_t r = 0; r < g_result_count; r++)
+    for (size_t r = 0; r < shown; r++)
     {
         int pos = g_rank_pos[r];
         char num[24], idbuf[16], hits[24], score[16];
         sprintf(num, "%zu", r + 1);
         sprintf(idbuf, "%d", g_col.documents[pos].id);
-        sprintf(hits, "%d / %d", g_scores[pos], nwords);
+        sprintf(hits, "%d / %d", g_hits[pos], g_last_words);
         sprintf(score, "%d", g_scores[pos]);
 
         /* build "Matched": the query words this document actually contains,
@@ -264,7 +382,7 @@ static void do_search(void)
         char matched[MAX_WORDS * (WORD_LEN + 1)];
         matched[0] = '\0';
         int docid = g_col.documents[pos].id;
-        for (int w = 0; w < nwords; w++)
+        for (int w = 0; w < g_last_words; w++)
         {
             if (wentry[w] < 0) continue;
             IndexEntry *en = &g_idx.entries[wentry[w]];
@@ -274,7 +392,7 @@ static void do_search(void)
             if (has)
             {
                 if (matched[0] != '\0') strcat(matched, " ");
-                strcat(matched, words[w]);
+                strcat(matched, last_terms[w]);
             }
         }
 
@@ -292,18 +410,132 @@ static void do_search(void)
     }
 
     char lbl[64];
-    sprintf(lbl, "RESULTS   -   %zu matches", g_result_count);
+    sprintf(lbl, "Showing %zu of %zu matches", shown, g_result_count);
     SetWindowText(g_reslbl, lbl);
+}
+
+static void do_search(void)
+{
+    char query[256];
+    char words[MAX_WORDS][WORD_LEN];
+
+    if (!g_ready) return;
+    GetWindowText(g_search, query, sizeof(query));
+
+    int nwords = parse_query(query, words);
+    strcpy(last_query, query);
+    memcpy(last_terms, words, nwords * sizeof words[0]);
+    g_last_words = nwords;
+    EnableWindow(save_button, nwords > 0);
+    SetWindowText(g_preview, "");
+    SetWindowText(g_prevlbl, "PREVIEW");
+    ListView_DeleteAllItems(g_reslist);
+    g_result_count = 0;
+
+    if (nwords == 0)
+    {
+        SetWindowText(g_reslbl, "RESULTS   -   0 matches");
+        return;
+    }
+
+    rank_inverted(words, nwords);
+
+    /* OR (Any) keeps docs with >= 1 word; AND (All) needs every distinct word */
+    int mode = (int)SendMessage(g_mode, CB_GETCURSEL, 0, 0);
+    last_all = mode == 1;
+    int need = (mode == 1) ? nwords : 1;
+
+    for (size_t i = 0; i < g_col.count; i++)
+        if (g_hits[i] >= need) g_rank_pos[g_result_count++] = (int)i;
+    show_sorted_results();
 }
 
 static void do_clear(void)
 {
+    g_last_words = 0;
+    EnableWindow(save_button, FALSE);
     SetWindowText(g_search, "");
     ListView_DeleteAllItems(g_reslist);
     SetWindowText(g_preview, "");
     SetWindowText(g_prevlbl, "PREVIEW");
     SetWindowText(g_reslbl, "RESULTS   -   0 matches");
     g_result_count = 0;
+}
+
+static int benchmark_queries(FILE *input, FILE *csv, int all)
+{
+    int *indexed = malloc(g_col.count * sizeof *indexed);
+    int *linear = malloc(g_col.count * sizeof *linear);
+    int *scores = malloc(g_col.count * sizeof *scores);
+    int ok = indexed && linear && scores;
+    LARGE_INTEGER hz, start, middle, end;
+    if (!QueryPerformanceFrequency(&hz)) ok = 0;
+    fprintf(csv, "query,mode,index_matches,linear_matches,same_ids_and_scores,index_ms,linear_ms\n");
+    char line[258];
+    while (ok && fgets(line, sizeof line, input)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (strlen(line) > 255) { ok = 0; break; }
+        char words[MAX_WORDS][WORD_LEN];
+        int n = parse_query(line, words);
+        if (!n) continue;
+        int need = all ? n : 1;
+        QueryPerformanceCounter(&start);
+        rank_inverted(words, n);
+        size_t ni = collect_ranked(indexed, need);
+        QueryPerformanceCounter(&middle);
+        for (size_t i = 0; i < ni; i++) scores[i] = g_scores[indexed[i]];
+        double index_ms = 1000.0 * (middle.QuadPart-start.QuadPart) / hz.QuadPart;
+        QueryPerformanceCounter(&start);
+        rank_linear(words, n);
+        size_t nl = collect_ranked(linear, need);
+        QueryPerformanceCounter(&end);
+        int equal = ni == nl;
+        for (size_t i = 0; equal && i < ni; i++)
+            equal = indexed[i] == linear[i] && scores[i] == g_scores[linear[i]];
+        fputc('"', csv);
+        for (const char *c = line; *c; c++) {
+            if (*c == '"') fputc('"', csv);
+            fputc(*c, csv);
+        }
+        fprintf(csv, "\",%s,%zu,%zu,%s,%.6f,%.6f\n", all ? "All" : "Any",
+                ni, nl, equal ? "yes" : "no", index_ms,
+                1000.0 * (end.QuadPart-start.QuadPart) / hz.QuadPart);
+        if (ferror(csv)) ok = 0;
+    }
+    free(indexed);
+    free(linear);
+    free(scores);
+    if (g_last_words) rank_inverted(last_terms, g_last_words);
+    return ok && !ferror(input) && !ferror(csv);
+}
+
+static void batch_dialog(HWND owner)
+{
+    if (!g_ready) return;
+    wchar_t source[MAX_PATH] = L"", output[MAX_PATH] = L"benchmark.csv";
+    OPENFILENAMEW dialog = {0};
+    dialog.lStructSize = sizeof dialog;
+    dialog.hwndOwner = owner;
+    dialog.lpstrTitle = L"Choose a text file with one query per line";
+    dialog.lpstrFilter = L"Query files (*.txt)\0*.txt\0All files\0*.*\0";
+    dialog.lpstrFile = source;
+    dialog.nMaxFile = MAX_PATH;
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&dialog)) return;
+    dialog.lpstrTitle = L"Save benchmark results";
+    dialog.lpstrFile = output;
+    dialog.lpstrDefExt = L"csv";
+    dialog.lpstrFilter = L"CSV files\0*.csv\0";
+    dialog.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST;
+    if (!GetSaveFileNameW(&dialog)) return;
+    FILE *input = _wfsopen(source, L"r", _SH_DENYWR);
+    FILE *csv = input ? _wfopen(output, L"w") : NULL;
+    int ok = csv && benchmark_queries(input, csv, SendMessage(g_mode, CB_GETCURSEL, 0, 0) == 1);
+    if (csv && fclose(csv)) ok = 0;
+    if (input) fclose(input);
+    MessageBox(owner, ok ? "Benchmark CSV saved." :
+        "Benchmark incomplete. Check the file paths and limit each query to 255 characters.",
+        "Batch Benchmark", MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONERROR));
 }
 
 static void do_benchmark(void)
@@ -347,10 +579,11 @@ static void do_benchmark(void)
         "Inverted index : %.4f ms / query  (%d runs)\n"
         "Linear search  : %.4f ms / query  (%d runs)\n"
         "Speed-up       : %.1fx\n\n"
-        "Both methods rank by the number of distinct query words found.",
+        "Both methods weight term frequency by corpus rarity.",
         query, docs, terms, g_build_ms / 1000.0,
         inv_ms, inv_runs, lin_ms, lin_runs, speedup);
 
+    if (g_last_words) rank_inverted(last_terms, g_last_words);
     MessageBox(NULL, msg, "Benchmark - inverted index vs linear search",
                MB_OK | MB_ICONINFORMATION);
 }
@@ -406,6 +639,7 @@ static void load_everything(void)
     for (int i = 0; i <= g_maxid; i++) g_id2idx[i] = -1;
     for (size_t i = 0; i < g_col.count; i++) g_id2idx[g_col.documents[i].id] = (int)i;
 
+    g_hits = calloc(g_col.count, sizeof *g_hits);
     g_scores   = (int *)malloc(sizeof(int) * g_col.count);
     g_rank_pos = (int *)malloc(sizeof(int) * g_col.count);
 
@@ -414,7 +648,7 @@ static void load_everything(void)
     clock_t e = clock();
     g_build_ms = ((double)(e - s) / CLOCKS_PER_SEC) * 1000.0;
 
-    if (!ok || !g_scores || !g_rank_pos || !g_id2idx)
+    if (!ok || !g_hits || !g_scores || !g_rank_pos || !g_id2idx)
     {
         SetWindowText(g_status, "Failed to build the index.");
         return;
@@ -442,10 +676,16 @@ static void do_layout(HWND hwnd)
     int pad = 10, top = 10, rowh = 26, status_h = 22, lblh = 18, bw = 90, gap = 6;
 
     int combo_w = 110;
-    int bx3 = W - pad - bw;
+    int save_x = W - pad - bw;
+    MoveWindow(save_button, save_x, top, bw, rowh, TRUE);
+    int bx3 = save_x - gap - bw;
     int bx2 = bx3 - gap - bw;
     int bx1 = bx2 - gap - bw;
-    int cmbx = bx1 - gap - combo_w;
+    int batch_x = bx1 - gap - bw;
+    MoveWindow(GetDlgItem(hwnd, ID_BATCH), batch_x, top, bw, rowh, TRUE);
+    int limit_x = batch_x - gap - 76;
+    MoveWindow(limit_box, limit_x, top, 76, 120, TRUE);
+    int cmbx = limit_x - gap - combo_w;
     MoveWindow(g_search, pad, top, cmbx - gap - pad, rowh, TRUE);
     MoveWindow(g_mode, cmbx, top, combo_w, 200, TRUE);
     MoveWindow(GetDlgItem(hwnd, ID_SEARCHBTN), bx1, top, bw, rowh, TRUE);
@@ -503,6 +743,18 @@ static HWND mk_label(HWND hwnd, int id, const char *text, HINSTANCE inst)
                         0, 0, 10, 10, hwnd, (HMENU)(LONG_PTR)id, inst, NULL);
 }
 
+static void update_score_arrow(void)
+{
+    HWND header = ListView_GetHeader(g_reslist);
+    HDITEM item = {0};
+    item.mask = HDI_FORMAT;
+    if (Header_GetItem(header, SCORE_COLUMN, &item)) {
+        item.fmt &= ~(HDF_SORTUP | HDF_SORTDOWN);
+        item.fmt |= score_ascending ? HDF_SORTUP : HDF_SORTDOWN;
+        Header_SetItem(header, SCORE_COLUMN, &item);
+    }
+}
+
 static void create_controls(HWND hwnd)
 {
     HINSTANCE inst = (HINSTANCE)GetWindowLongPtr(hwnd, GWLP_HINSTANCE);
@@ -510,6 +762,8 @@ static void create_controls(HWND hwnd)
     g_search = CreateWindow("EDIT", "",
         WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
         0, 0, 10, 10, hwnd, (HMENU)ID_SEARCHBOX, inst, NULL);
+
+    SendMessageW(g_search, EM_SETCUEBANNER, TRUE, (LPARAM)L"Enter your search query here");
 
     g_mode = CreateWindow("COMBOBOX", "",
         WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
@@ -525,6 +779,16 @@ static void create_controls(HWND hwnd)
     CreateWindow("BUTTON", "Benchmark", WS_CHILD | WS_VISIBLE,
         0, 0, 10, 10, hwnd, (HMENU)ID_BENCHBTN, inst, NULL);
 
+    limit_box = CreateWindow("COMBOBOX", "", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
+        0, 0, 76, 120, hwnd, (HMENU)ID_LIMIT, inst, NULL);
+    SendMessage(limit_box, CB_ADDSTRING, 0, (LPARAM)"Top 5");
+    SendMessage(limit_box, CB_ADDSTRING, 0, (LPARAM)"Top 10");
+    SendMessage(limit_box, CB_ADDSTRING, 0, (LPARAM)"All");
+    SendMessage(limit_box, CB_SETCURSEL, 0, 0);
+    CreateWindow("BUTTON", "Batch...", WS_CHILD | WS_VISIBLE,
+        0, 0, 10, 10, hwnd, (HMENU)ID_BATCH, inst, NULL);
+    save_button = CreateWindow("BUTTON", "Save Report", WS_CHILD | WS_VISIBLE | WS_DISABLED,
+        0, 0, 10, 10, hwnd, (HMENU)ID_SAVE, inst, NULL);
     g_doclbl = mk_label(hwnd, ID_DOCLBL, "DOCUMENTS", inst);
     g_reslbl = mk_label(hwnd, ID_RESLBL, "RESULTS   -   0 matches", inst);
     g_prevlbl = mk_label(hwnd, ID_PREVLBL, "PREVIEW", inst);
@@ -539,7 +803,8 @@ static void create_controls(HWND hwnd)
     add_col(g_reslist, 1, "ID", 50);
     add_col(g_reslist, 2, "Document", 170);
     add_col(g_reslist, 3, "Hits", 55);
-    add_col(g_reslist, 4, "Score", 55);
+    add_col(g_reslist, SCORE_COLUMN, "Score", 80);
+    update_score_arrow();
     add_col(g_reslist, 5, "Matched", 160);
 
     g_preview = CreateWindow("EDIT", "",
@@ -567,6 +832,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_COMMAND:
             if (LOWORD(wParam) == ID_SEARCHBTN) do_search();
+            else if (LOWORD(wParam) == ID_BATCH) batch_dialog(hwnd);
+            else if (LOWORD(wParam) == ID_LIMIT && HIWORD(wParam) == CBN_SELCHANGE && g_last_words)
+                show_sorted_results();
+            else if (LOWORD(wParam) == ID_SAVE) save_report(hwnd);
             else if (LOWORD(wParam) == ID_CLEARBTN) do_clear();
             else if (LOWORD(wParam) == ID_BENCHBTN) do_benchmark();
             return 0;
@@ -574,6 +843,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_NOTIFY:
         {
             LPNMHDR nh = (LPNMHDR)lParam;
+            if (nh->idFrom == ID_RESLIST && nh->code == LVN_COLUMNCLICK &&
+                ((NMLISTVIEW *)lParam)->iSubItem == SCORE_COLUMN) {
+                score_ascending = !score_ascending;
+                update_score_arrow();
+                if (g_last_words) show_sorted_results();
+                return 0;
+            }
             if (nh->code == LVN_ITEMCHANGED)
             {
                 NMLISTVIEW *nv = (NMLISTVIEW *)lParam;
@@ -581,9 +857,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 {
                     if (nh->idFrom == ID_RESLIST &&
                         nv->iItem >= 0 && (size_t)nv->iItem < g_result_count)
-                        preview_doc(g_rank_pos[nv->iItem]);
+                        preview_doc(g_rank_pos[nv->iItem], 1);
                     else if (nh->idFrom == ID_DOCLIST)
-                        preview_doc(nv->iItem);   /* doc list row == collection index */
+                        preview_doc(nv->iItem, 0);   /* doc list row == collection index */
                 }
             }
             return 0;
@@ -593,6 +869,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             free_index(&g_idx);
             free_collection(&g_col);
             free(g_id2idx);
+            free(g_hits);
             free(g_scores);
             free(g_rank_pos);
             PostQuitMessage(0);
