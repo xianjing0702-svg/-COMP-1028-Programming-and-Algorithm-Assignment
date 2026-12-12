@@ -62,6 +62,7 @@ static size_t g_bytes    = 0;
 static int   *g_id2idx = NULL;
 static int    g_maxid  = 0;
 
+// Hits count distinct query words for Any/All filtering. Scores determine result order.
 static int *g_hits;
 static int   *g_scores = NULL;
 static int   *g_rank_pos = NULL;
@@ -308,6 +309,7 @@ static int compare_positions(const void *left, const void *right)
     return (x > y) - (x < y);
 }
 
+// Reverse the score comparison while keeping smaller document IDs first on ties.
 static int compare_positions_ascending(const void *left, const void *right)
 {
     int a = *(const int *)left, b = *(const int *)right;
@@ -324,6 +326,7 @@ static size_t collect_ranked(int *positions, int required_hits)
     return count;
 }
 
+// Time both methods on the last submitted query, including filtering and sorting.
 static int write_search_timings(FILE *file)
 {
     LARGE_INTEGER hz, start, end;
@@ -352,6 +355,7 @@ static int write_search_timings(FILE *file)
                    indexed_ms, linear_ms) >= 0;
 }
 
+// Keep all matches for export. The Top K setting limits only the rows displayed.
 static void show_sorted_results(void)
 {
 
@@ -462,6 +466,7 @@ static void do_clear(void)
     g_result_count = 0;
 }
 
+// Compare every ranked document and score for each query before writing its CSV row.
 static int benchmark_queries(FILE *input, FILE *csv, int all)
 {
     int *indexed = malloc(g_col.count * sizeof *indexed);

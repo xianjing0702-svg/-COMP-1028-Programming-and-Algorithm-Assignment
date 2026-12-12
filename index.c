@@ -62,6 +62,7 @@ static int add_document_id(IndexEntry *entry, int document_id)
     {
         if (entry->document_ids[i] == document_id) 
         {
+            // Repeated words update the existing posting for this document.
             entry->frequencies[i]++;
             return 1;
         }
@@ -221,11 +222,13 @@ static int levels(size_t count)
 
 int term_weight(size_t documents, size_t document_frequency)
 {
+    // A term found in half as many documents gains one rarity level.
     return document_frequency ? levels(documents / document_frequency) : 0;
 }
 
 int term_score(int frequency, int weight)
 {
+    // Frequencies 1, 2-3 and 4-7 earn respectively 1, 2 and 3 times the weight.
     return levels((size_t)frequency) * weight;
 }
 
